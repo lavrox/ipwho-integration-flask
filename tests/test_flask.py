@@ -158,6 +158,11 @@ class LookupTest(unittest.TestCase):
             self.assertEqual(get("91.0.0.1", "/health").get_json()["error"], "skipped")
         self.assertEqual(api.calls, [])
 
+    def test_a_host_header_cannot_get_a_blocked_visitor_skipped(self):
+        with site(skip=lambda: request.path == "/favicon.ico") as (api, get):
+            response = get("91.0.0.1", "/blocked", headers=[("Host", "x/favicon.ico?")])
+        self.assertIn(response.status_code, (400, 403))  # Werkzeug may refuse the header itself
+
     def test_get_ip_replaces_the_remote_address(self):
         with site(get_ip=lambda: request.headers.get("CF-Connecting-IP")) as (api, get):
             info = get(headers=[("CF-Connecting-IP", "91.0.0.9")]).get_json()

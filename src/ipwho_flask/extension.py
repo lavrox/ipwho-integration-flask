@@ -1,12 +1,19 @@
 """The Flask extension, which sets `g.ipwho`, and the country rules."""
 
 from functools import wraps
+from typing import Any, Awaitable, Callable, Optional, TypeVar, Union, cast
 
-from flask import current_app, g, make_response, request
+from flask import Flask, Response, current_app, g, make_response, request
+from flask.typing import ResponseReturnValue
 
-from ._core import REFUSAL_TEXT, Client, CountryRule, public_ip
+from ._core import REFUSAL_TEXT, Client, Countries, CountryRule, IPWhoError, Transport, public_ip
 from ._core import IPWho as IPWhoInfo
 from ._version import __version__
+
+_View = TypeVar("_View", bound=Callable[..., Any])
+_OnBlock = Callable[[], Union[ResponseReturnValue, Awaitable[ResponseReturnValue]]]
+_GetIp = Callable[[], Union[Optional[str], Awaitable[Optional[str]]]]
+_Skip = Callable[[], Union[bool, Awaitable[bool]]]
 
 _CLIENT_CONFIG = {
     "IPWHO_API_KEY": "api_key",
@@ -19,7 +26,8 @@ _RULE_CONFIG = ("IPWHO_BLOCK_COUNTRIES", "IPWHO_ALLOW_COUNTRIES", "IPWHO_UNKNOWN
 _ENVIRON_KEY = "ipwho.info"
 
 
-def _refusal(rule, on_block):
+def _refusal(rule: CountryRule, on_block: Optional[_OnBlock]) -> Response:
+    response: Response
     if on_block is None:
         response = current_app.response_class(REFUSAL_TEXT, status=rule.status, mimetype="text/plain")
     else:
@@ -28,16 +36,16 @@ def _refusal(rule, on_block):
     return response
 
 
-class _Guard:
+class CountryGuard:
     """A country rule. Use it above a view, or give `check` to before_request."""
 
-    def __init__(self, rule, on_block):
+    def __init__(self, rule: CountryRule, on_block: Optional[_OnBlock]) -> None:
         if on_block is not None and not callable(on_block):
             raise TypeError(f"{rule.name}: on_block must be a function")
         self.rule = rule
         self.on_block = on_block
 
-    def check(self):
+    def check(self) -> Optional[Response]:
         """Returns the refusal, or None to let the request through."""
         info = request.environ.get(_ENVIRON_KEY)
         if info is None:
@@ -48,27 +56,31 @@ class _Guard:
             return _refusal(self.rule, self.on_block)
         return None
 
-    def __call__(self, view):
+    def __call__(self, view: _View) -> _View:
         @wraps(view)
-        def wrapper(*args, **kwargs):
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
             refused = self.check()
             if refused is not None:
                 return refused
             return current_app.ensure_sync(view)(*args, **kwargs)
 
-        return wrapper
+        return cast(_View, wrapper)
 
 
-def block_countries(codes, *, unknown="allow", status=403, on_block=None):
+def block_countries(
+    codes: Countries, *, unknown: str = "allow", status: int = 403, on_block: Optional[_OnBlock] = None
+) -> CountryGuard:
     """Refuses visitors from the listed countries."""
-    return _Guard(
+    return CountryGuard(
         CountryRule("block_countries", codes, allow=False, unknown=unknown, status=status), on_block
     )
 
 
-def allow_countries(codes, *, unknown="allow", status=403, on_block=None):
+def allow_countries(
+    codes: Countries, *, unknown: str = "allow", status: int = 403, on_block: Optional[_OnBlock] = None
+) -> CountryGuard:
     """Lets through only visitors from the listed countries (see `unknown`)."""
-    return _Guard(
+    return CountryGuard(
         CountryRule("allow_countries", codes, allow=True, unknown=unknown, status=status), on_block
     )
 
@@ -81,7 +93,16 @@ class IPWho:
         ipwho = IPWho(app)          # or ipwho = IPWho(), then ipwho.init_app(app)
     """
 
-    def __init__(self, app=None, *, get_ip=None, skip=None, on_block=None, on_error=None, transport=None):
+    def __init__(
+        self,
+        app: Optional[Flask] = None,
+        *,
+        get_ip: Optional[_GetIp] = None,
+        skip: Optional[_Skip] = None,
+        on_block: Optional[_OnBlock] = None,
+        on_error: Optional[Callable[[IPWhoError], object]] = None,
+        transport: Optional[Transport] = None,
+    ) -> None:
         for name, value in (("get_ip", get_ip), ("skip", skip), ("on_block", on_block)):
             if value is not None and not callable(value):
                 raise TypeError(f"ipwho: {name} must be a function")
@@ -93,7 +114,7 @@ class IPWho:
         if app is not None:
             self.init_app(app)
 
-    def init_app(self, app):
+    def init_app(self, app: Flask) -> None:
         if "ipwho" in app.extensions:
             raise RuntimeError("ipwho: this app already has IPWho")
         # A misspelt rule must not quietly let everyone through.
@@ -114,12 +135,12 @@ class IPWho:
         status = app.config.get("IPWHO_BLOCK_STATUS", 403)
         CountryRule("IPWHO_UNKNOWN/IPWHO_BLOCK_STATUS", [], allow=False, unknown=unknown, status=status)
         guards = [
-            _Guard(CountryRule(key, app.config[key], allow=allow, unknown=unknown, status=status), self.on_block)
+            CountryGuard(CountryRule(key, app.config[key], allow=allow, unknown=unknown, status=status), self.on_block)
             for key, allow in (("IPWHO_BLOCK_COUNTRIES", False), ("IPWHO_ALLOW_COUNTRIES", True))
             if app.config.get(key) is not None
         ]
 
-        def look_up():
+        def look_up() -> Optional[Response]:
             info = self._resolve(client)
             request.environ[_ENVIRON_KEY] = g.ipwho = info
             for guard in guards:
@@ -131,7 +152,7 @@ class IPWho:
         app.extensions["ipwho"] = client
         app.before_request(look_up)
 
-    def _resolve(self, client):
+    def _resolve(self, client: Client) -> IPWhoInfo:
         # ensure_sync: an async function's coroutine would otherwise read as true,
         # and an async skip would skip every request.
         if self.skip is not None and current_app.ensure_sync(self.skip)():

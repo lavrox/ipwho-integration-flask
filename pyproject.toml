@@ -18,6 +18,7 @@ keywords = [
 classifiers = [
     "Framework :: Flask",
     "Programming Language :: Python :: 3",
+    "Typing :: Typed",
 ]
 dependencies = ["Flask>=3.0"]
 

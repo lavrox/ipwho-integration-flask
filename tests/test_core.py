@@ -1,12 +1,13 @@
 """The parts that don't need Flask: addresses and the real HTTP transport,
 against a server on this machine."""
 
+import sys
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from ipwho_flask._core import Client, CountryRule, https_transport, public_ip
+from ipwho_flask._core import MAX_IN_FLIGHT, Client, CountryRule, https_transport, public_ip
 
 from .fake import FakeApi, reply
 
@@ -140,6 +141,92 @@ class ClientTest(unittest.TestCase):
             with self.assertRaises(ValueError) as caught:
                 Client(user_agent="test", api_key=key)
             self.assertNotIn("secr", str(caught.exception))
+
+
+def wait_for(condition):
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline, "timed out waiting"
+        time.sleep(0.005)
+
+
+class PauseTest(unittest.TestCase):
+    def test_a_late_burst_refusal_does_not_cut_a_longer_pause_short(self):
+        calls = []
+
+        def answer(url, headers, timeout):
+            calls.append(url)
+            burst = "91.0.0.2" in url
+            time.sleep(0.06 if burst else 0.005)  # the burst refusal arrives last
+            return reply(429, {"error": "burst_limit_exceeded" if burst else "rate_limit_exceeded"})
+
+        client = Client(user_agent="test", api_key="test-key", transport=answer, on_error=lambda error: None)
+        threads = [threading.Thread(target=client.lookup, args=(ip,)) for ip in ("91.0.0.1", "91.0.0.2")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        time.sleep(1.1)
+        self.assertEqual(client.lookup("91.0.0.3").error, "rate_limit_exceeded")
+        self.assertEqual(len(calls), 2)
+
+
+class OnErrorTest(unittest.TestCase):
+    def test_it_is_not_called_while_the_transport_error_is_being_handled(self):
+        # A handler that logs "the current exception" must find none: the
+        # transport's can carry the request headers, and so the key.
+        def leak(url, headers, timeout):
+            raise ValueError(f"bad request: {headers}")
+
+        def stuck(url, headers, timeout):
+            raise TimeoutError(f"timed out: {headers}")
+
+        for transport, code in ((leak, "network_error"), (stuck, "timeout")):
+            seen = []
+            client = Client(
+                user_agent="test",
+                api_key="secret-key-123",
+                transport=transport,
+                on_error=lambda error: seen.append((error.code, sys.exc_info()[0], error.__context__)),
+            )
+            client.lookup("91.0.0.1")
+            self.assertEqual(seen, [(code, None, None)])
+
+
+class InFlightTest(unittest.TestCase):
+    def test_stuck_calls_are_capped(self):
+        release = threading.Event()
+
+        def answer(n):
+            if n <= MAX_IN_FLIGHT:
+                release.wait(10)
+            return reply(200)
+
+        api = FakeApi(answer)
+        seen = []
+        client = Client(
+            user_agent="test", api_key="test-key", transport=api, timeout=0.005,
+            on_error=lambda error: seen.append(str(error)),
+        )
+        self.addCleanup(release.set)
+        for n in range(MAX_IN_FLIGHT):
+            self.assertEqual(client.lookup(f"91.0.{n}.1").error, "timeout")
+        wait_for(lambda: len(api.calls) == MAX_IN_FLIGHT)
+
+        threads = threading.active_count()
+        for ip in ("91.1.0.1", "91.1.0.2"):
+            self.assertEqual(client.lookup(ip).error, "network_error")
+        self.assertEqual(len(api.calls), MAX_IN_FLIGHT)
+        self.assertEqual(threading.active_count(), threads)
+        self.assertEqual(len([message for message in seen if "in progress" in message]), 1)
+
+        release.set()
+        wait_for(lambda: client._in_flight == 0)
+        client.timeout = 2
+        self.assertEqual(client.lookup("91.1.0.1").country_code, "DE")  # not cached as a failure
+
+    def test_the_cap_is_100(self):
+        self.assertEqual(MAX_IN_FLIGHT, 100)
 
 
 class CountryListTest(unittest.TestCase):

@@ -15,3 +15,9 @@ python3 -m venv "$work/user"
 "$work/user/bin/pip" install --quiet "$work"/dist/*.whl
 cp "$root/scripts/smoke.py" "$work/smoke.py"
 (cd "$work" && "$work/user/bin/python" smoke.py)
+
+# The installed package and code that uses it, under mypy --strict.
+"$work/user/bin/pip" install --quiet mypy
+cp "$root/scripts/typed_use.py" "$work/typed_use.py"
+(cd "$work" && "$work/user/bin/mypy" --strict --no-incremental -p ipwho_flask)
+(cd "$work" && "$work/user/bin/mypy" --strict --no-incremental typed_use.py)

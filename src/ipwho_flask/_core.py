@@ -17,16 +17,24 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
 API_URL = "https://api.ipwho.org/ip/"
 FIELDS = "geoLocation,timezone,currency,security"
 REFUSAL_TEXT = "Sorry, this is not available in your country."
 
-_MINUTE = 60
+_MINUTE = 60.0
 _DAY = 24 * 60 * _MINUTE
 _MAX_TIMEOUT = 60
 _MAX_BODY = 1_000_000
+# A call that is stuck (a DNS server that never answers) keeps its thread after the
+# request has given up on it, so only this many are allowed at once.
+MAX_IN_FLIGHT = 100
+
+# transport(url, headers, timeout) -> (status, body)
+Transport = Callable[[str, Dict[str, str], float], Tuple[int, Union[bytes, str]]]
+Countries = Union["list[str]", "tuple[str, ...]", "set[str]", "frozenset[str]"]
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +52,7 @@ _NOT_PUBLIC = tuple(
 )
 
 
-def public_ip(value):
+def public_ip(value: object) -> Optional[str]:
     """Returns a public IP address in plain form, or None."""
     if not isinstance(value, str):
         return None
@@ -66,7 +74,7 @@ def public_ip(value):
     return ip
 
 
-def _cache_key(ip):
+def _cache_key(ip: str) -> str:
     # IPv4 addresses are cached one by one. IPv6 addresses are cached by their
     # /64, the block one connection usually gets, so a visitor who changes
     # address inside it doesn't use up a lookup each time.
@@ -79,20 +87,20 @@ def _cache_key(ip):
 class IPWho:
     """What is known about one visitor. Any field can be None."""
 
-    ip: "str | None" = None
-    country_code: "str | None" = None
-    country: "str | None" = None
-    is_eu: "bool | None" = None
-    currency: "str | None" = None
-    timezone: "str | None" = None
-    is_vpn: "bool | None" = None
-    is_tor: "bool | None" = None
-    data: "dict | None" = None
-    error: "str | None" = None
+    ip: Optional[str] = None
+    country_code: Optional[str] = None
+    country: Optional[str] = None
+    is_eu: Optional[bool] = None
+    currency: Optional[str] = None
+    timezone: Optional[str] = None
+    is_vpn: Optional[bool] = None
+    is_tor: Optional[bool] = None
+    data: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
 
 
-def _info(ip, data=None, error=None):
-    def section(name):
+def _info(ip: Optional[str], data: Optional[Dict[str, Any]] = None, error: Optional[str] = None) -> IPWho:
+    def section(name: str) -> Dict[str, Any]:
         value = data.get(name) if data else None
         return value if isinstance(value, dict) else {}
 
@@ -118,18 +126,18 @@ def _info(ip, data=None, error=None):
 class IPWhoError(Exception):
     """A failed lookup, as passed to on_error. Never raised into a request."""
 
-    def __init__(self, message, code, status=None):
+    def __init__(self, message: str, code: str, status: Optional[int] = None) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
 
 
-def https_transport(url, headers, timeout):
+def https_transport(url: str, headers: Dict[str, str], timeout: float) -> Tuple[int, bytes]:
     """GET `url` and return (status, body). Redirects are never followed."""
     parts = urlsplit(url)
     deadline = time.monotonic() + timeout
     connection_class = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    connection = connection_class(parts.hostname, parts.port, timeout=timeout)
+    connection = connection_class(parts.hostname or "", parts.port, timeout=timeout)
     try:
         connection.request("GET", f"{parts.path}?{parts.query}", headers=headers)
         # The response holds the socket, so it has to be closed as well.
@@ -153,15 +161,15 @@ def https_transport(url, headers, timeout):
 class _Flight:
     """One lookup in progress, shared by the requests that are waiting for it."""
 
-    def __init__(self, ip, entry):
+    def __init__(self, ip: str, entry: "_Entry") -> None:
         self.ip = ip
         self.entry = entry
-        self.result = None
+        self.result: Optional[IPWho] = None
         self.done = threading.Event()
-        self._callbacks = []
+        self._callbacks: "list[Callable[[], object]]" = []
         self._lock = threading.Lock()
 
-    def resolve(self, result):
+    def resolve(self, result: IPWho) -> None:
         with self._lock:
             self.result = result
             self.done.set()
@@ -172,7 +180,7 @@ class _Flight:
             except Exception:  # one waiter that has gone away must not stop the rest
                 pass
 
-    def add_done_callback(self, callback):
+    def add_done_callback(self, callback: Callable[[], object]) -> None:
         with self._lock:
             if not self.done.is_set():
                 self._callbacks.append(callback)
@@ -183,12 +191,12 @@ class _Flight:
 @dataclasses.dataclass
 class _Entry:
     expires: float = 0.0
-    known: "IPWho | None" = None  # the last real answer
-    result: "IPWho | None" = None
-    flight: "_Flight | None" = None
+    known: Optional[IPWho] = None  # the last real answer
+    result: Optional[IPWho] = None
+    flight: Optional[_Flight] = None
 
 
-def _number(name, value, ok, rule):
+def _number(name: str, value: object, ok: Callable[[float], bool], rule: str) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"ipwho: {name} must be {rule}")
     if not math.isfinite(value) or not ok(value):
@@ -201,14 +209,14 @@ class Client:
     def __init__(
         self,
         *,
-        user_agent,
-        api_key=None,
-        timeout=1.5,
-        cache_ttl=_DAY,
-        max_entries=10_000,
-        on_error=None,
-        transport=None,
-    ):
+        user_agent: str,
+        api_key: Optional[str] = None,
+        timeout: float = 1.5,
+        cache_ttl: float = _DAY,
+        max_entries: int = 10_000,
+        on_error: Optional[Callable[[IPWhoError], object]] = None,
+        transport: Optional[Transport] = None,
+    ) -> None:
         if api_key is None:
             api_key = os.environ.get("IPWHO_API_KEY", "")
         if not isinstance(api_key, str):
@@ -235,17 +243,19 @@ class Client:
         self.timeout = timeout
         self.cache_ttl = cache_ttl
         self.max_entries = max_entries
-        self._on_error = on_error or (lambda error: log.warning("%s", error))
-        self._transport = transport or https_transport
-        self._cache = OrderedDict()
+        self._on_error: Callable[[IPWhoError], object] = on_error or (lambda error: log.warning("%s", error))
+        self._transport: Transport = transport or https_transport
+        self._cache: "OrderedDict[str, _Entry]" = OrderedDict()
         self._lock = threading.Lock()
         self._paused_until = 0.0  # after a refusal that would only repeat
-        self._paused_code = None
+        self._paused_code: Optional[str] = None
         self._warned_no_public_ip = False
+        self._in_flight = 0  # transport calls that have not returned
+        self._next_full_report = 0.0
 
     # -- what the integrations call -------------------------------------------
 
-    def lookup(self, ip):
+    def lookup(self, ip: str) -> IPWho:
         """The answer for a public address. Blocks for at most `timeout`; never raises."""
         result, flight, owner = self.begin(ip)
         if flight is not None:
@@ -254,9 +264,10 @@ class Client:
             elif not flight.done.wait(self.timeout + 1):
                 return self.for_request(flight.entry.known or _info(ip, error="timeout"), ip)
             result = flight.result
+        assert result is not None
         return self.for_request(result, ip)
 
-    def begin(self, ip):
+    def begin(self, ip: str) -> Tuple[Optional[IPWho], Optional[_Flight], bool]:
         """Returns (result, None, False) when no call is needed. Otherwise
         (None, flight, owner), and the owner must call run(flight)."""
         key = _cache_key(ip)
@@ -272,15 +283,26 @@ class Client:
             known = entry.known if entry is not None else None
             if self._paused_until > now:
                 return known or _info(ip, error=self._paused_code), None, False
-            entry = _Entry(known=known)
-            entry.flight = _Flight(ip, entry)
-            self._cache[key] = entry
-            self._cache.move_to_end(key)
-            if len(self._cache) > self.max_entries:
-                self._cache.popitem(last=False)
-            return None, entry.flight, True
+            if self._in_flight < MAX_IN_FLIGHT:
+                self._in_flight += 1  # given back when the transport returns
+                entry = _Entry(known=known)
+                flight = entry.flight = _Flight(ip, entry)
+                self._cache[key] = entry
+                self._cache.move_to_end(key)
+                if len(self._cache) > self.max_entries:
+                    self._cache.popitem(last=False)
+                return None, flight, True
+            # Full: nothing is started or cached, so the next request tries again.
+            report = now >= self._next_full_report
+            if report:
+                self._next_full_report = now + _MINUTE
+        if report:
+            self._report(
+                "network_error", None, f"{MAX_IN_FLIGHT} lookups are still in progress, so no more are started"
+            )
+        return known or _info(ip, error="network_error"), None, False
 
-    def run(self, flight):
+    def run(self, flight: _Flight) -> None:
         """Makes the call for `flight` and hands the answer to everyone waiting."""
         result, ttl, answered = _info(flight.ip, error="network_error"), _MINUTE, False
         try:
@@ -290,17 +312,17 @@ class Client:
             with self._lock:
                 if answered:
                     entry.known = result
-                entry.result = entry.known or result
+                final = entry.result = entry.known or result
                 entry.expires = time.monotonic() + ttl
                 entry.flight = None
-            flight.resolve(entry.result)
+            flight.resolve(final)
 
-    def for_request(self, result, ip):
+    def for_request(self, result: IPWho, ip: str) -> IPWho:
         # Addresses in one IPv6 block share an answer, so put this visitor's own
         # on it. The data is copied so a change to it can't reach the cache.
         return dataclasses.replace(result, ip=ip, data=copy.deepcopy(result.data))
 
-    def no_public_ip(self, forwarded, hint):
+    def no_public_ip(self, forwarded: bool, hint: str) -> IPWho:
         # A forwarded request with no public address usually means a proxy setting
         # is wrong, and then no visitor's country is ever known.
         if forwarded and not self._warned_no_public_ip:
@@ -310,7 +332,7 @@ class Client:
 
     # -- the call ---------------------------------------------------------------
 
-    def _report(self, code, status=None, message=None):
+    def _report(self, code: str, status: Optional[int] = None, message: Optional[str] = None) -> None:
         if message is None:
             message = f"lookup failed ({code}{f', HTTP {status}' if status else ''})"
         try:
@@ -318,27 +340,37 @@ class Client:
         except Exception:  # a broken logger must not break the request
             pass
 
-    def _call(self, ip):
+    def _release(self) -> None:
+        with self._lock:
+            self._in_flight -= 1
+
+    def _call(self, ip: str) -> Tuple[int, Dict[str, Any]]:
         """The transport, with a limit on the whole call: a socket timeout covers
         one read at a time, and none covers a slow DNS answer."""
-        outcome = []
+        outcome: "list[Tuple[Any, Optional[BaseException]]]" = []
         done = threading.Event()
         url = f"{API_URL}{ip}?get={FIELDS}"
 
-        def work():
+        def work() -> None:
             try:
                 outcome.append((self._transport(url, dict(self._headers), self.timeout), None))
             except BaseException as error:
                 outcome.append((None, error))
             finally:
+                self._release()
                 done.set()
 
-        threading.Thread(target=work, name="ipwho-lookup", daemon=True).start()
+        thread = threading.Thread(target=work, name="ipwho-lookup", daemon=True)
+        try:
+            thread.start()
+        except BaseException:
+            self._release()
+            raise
         if not done.wait(self.timeout):
             raise TimeoutError("timed out")
-        reply, error = outcome[0]
-        if error is not None:
-            raise error
+        reply, failure = outcome[0]
+        if failure is not None:
+            raise failure
         status, raw = reply
         try:
             body = json.loads(raw)
@@ -346,21 +378,24 @@ class Client:
             body = None
         return status, body if isinstance(body, dict) else {}
 
-    def _ask(self, ip):
+    def _ask(self, ip: str) -> Tuple[IPWho, float, bool]:
         """Returns (result, seconds to keep it, whether the API really answered)."""
 
-        def fail(code, ttl, status=None):
+        def fail(code: str, ttl: float, status: Optional[int] = None) -> Tuple[IPWho, float, bool]:
             self._report(code, status)
             return _info(ip, error=code), ttl, False
 
+        failed = None
         try:
             status, body = self._call(ip)
         except BaseException as error:
-            # The error object is not passed on: it could carry request details.
-            if not isinstance(error, Exception):
-                return fail("network_error", _MINUTE)
             timed_out = isinstance(error, TimeoutError) or type(error).__name__ == "timeout"
-            return fail("timeout" if timed_out else "network_error", _MINUTE)
+            failed = "timeout" if timed_out else "network_error"
+        if failed is not None:
+            # Reported out here, after the except block: inside it, a handler that
+            # logs the current exception would print the transport's, which can
+            # carry the request headers and so the key.
+            return fail(failed, _MINUTE)
 
         data = body.get("data")
         if status == 200 and body.get("success") is True and isinstance(data, dict):
@@ -379,9 +414,11 @@ class Client:
             code = "bad_response" if status == 200 else f"http_{status}"
         if status in (401, 403, 429):
             wait = 1 if code == "burst_limit_exceeded" else _MINUTE
+            until = time.monotonic() + wait
             with self._lock:
-                self._paused_until = time.monotonic() + wait
-                self._paused_code = code
+                # A short pause arriving late must not cut a longer one.
+                if until > self._paused_until:
+                    self._paused_until, self._paused_code = until, code
             return fail(code, 0, status)
         return fail(code, _MINUTE, status)
 
@@ -389,7 +426,9 @@ class Client:
 class CountryRule:
     """A block list or an allow list, checked against a visitor's IPWho."""
 
-    def __init__(self, name, codes, *, allow, unknown="allow", status=403):
+    def __init__(
+        self, name: str, codes: Countries, *, allow: bool, unknown: str = "allow", status: int = 403
+    ) -> None:
         # Not any iterable: a generator or map() in a setting is used up the first
         # time it is read, and the next reading would block nothing.
         if not isinstance(codes, (list, tuple, set, frozenset)):
@@ -422,7 +461,7 @@ class CountryRule:
         self.unknown = unknown
         self.status = status
 
-    def refuses(self, info):
+    def refuses(self, info: IPWho) -> bool:
         if not info.country_code:
             return self.unknown == "block"
         return (info.country_code.upper() in self.countries) != self.allow

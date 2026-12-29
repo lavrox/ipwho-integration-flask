@@ -50,7 +50,7 @@ def members():
     return "Welcome"
 ```
 
-With an app factory, create `ipwho = IPWho()` and call `ipwho.init_app(app)` after loading your config.
+With an app factory, create `ipwho = IPWho()` and call `ipwho.init_app(app)` after loading your config. The package ships type hints.
 
 ## What `g.ipwho` holds
 
@@ -131,7 +131,7 @@ The guide to [a visitor's real IP address](https://www.ipwho.org/guides/get-visi
 
 ## Lookups and caching
 
-The lookup runs before every request, including static files and unknown URLs, and the app-wide rules apply to them. Each new visitor address uses one lookup (IPv6 addresses in the same /64 share one). The answer is kept in memory for 24 hours, and requests that arrive together share one lookup. A restart empties the cache, and each process keeps its own. Bots have IP addresses too, so count their traffic when you choose a plan.
+The lookup runs before every request, including static files and unknown URLs, and the app-wide rules apply to them. Each new visitor address uses one lookup (IPv6 addresses in the same /64 share one). The answer is kept in memory for 24 hours, and requests that arrive together share one lookup. At most 100 calls to the API can be in progress in one process: if that many are stuck (a DNS fault, say), further new addresses get `network_error` without a call until one returns. A restart empties the cache, and each process keeps its own. Bots have IP addresses too, so count their traffic when you choose a plan.
 
 ## Options
 
