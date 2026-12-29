@@ -121,7 +121,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 ```
 
-Too low, and every visitor looks like your proxy, so the country is unknown or wrong. Too high, and a visitor can choose their own address and get past your rules. With no proxy, don't use it. On a host that puts the address in its own header, pass `get_ip`:
+Too low, and every visitor looks like your proxy: they all get no country, or the proxy's country, and no error says so. Too high, and a visitor can choose their own address and get past your rules. With no proxy, don't use it. On a host that puts the address in its own header, pass `get_ip`:
 
 ```python
 IPWho(app, get_ip=lambda: request.headers.get("CF-Connecting-IP"))  # only if Cloudflare is in front
