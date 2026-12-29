@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ipwho-flask"
+dynamic = ["version"]
+description = "IP geolocation extension for Flask, using the IPWho.org IP geolocation API (https://www.ipwho.org): the visitor's country, currency, time zone and VPN/Tor flags on each request, with country block and allow lists."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "Lavrox" }]
+keywords = [
+    "flask", "flask-extension", "middleware", "geoip", "ip-geolocation", "geolocation", "country-blocking",
+    "geoblocking", "vpn-detection", "currency", "timezone", "ipwho", "lavrox",
+]
+classifiers = [
+    "Framework :: Flask",
+    "Programming Language :: Python :: 3",
+]
+dependencies = ["Flask>=3.0"]
+
+[project.urls]
+Homepage = "https://www.ipwho.org"
+Documentation = "https://www.ipwho.org/docs"
+Source = "https://github.com/lavrox/ipwho-integration-flask"
+Issues = "https://github.com/lavrox/ipwho-integration-flask/issues"
+
+[tool.hatch.version]
+path = "src/ipwho_flask/_version.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "example", "LICENSE", "README.md"]
