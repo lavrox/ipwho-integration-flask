@@ -390,7 +390,9 @@ class CountryRule:
     """A block list or an allow list, checked against a visitor's IPWho."""
 
     def __init__(self, name, codes, *, allow, unknown="allow", status=403):
-        if isinstance(codes, (str, bytes)) or not hasattr(codes, "__iter__"):
+        # Not any iterable: a generator or map() in a setting is used up the first
+        # time it is read, and the next reading would block nothing.
+        if not isinstance(codes, (list, tuple, set, frozenset)):
             raise TypeError(f"{name}: pass a list of two-letter country codes")
         countries = set()
         for value in codes:

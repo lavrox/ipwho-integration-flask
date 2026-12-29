@@ -6,7 +6,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from ipwho_flask._core import Client, https_transport, public_ip
+from ipwho_flask._core import Client, CountryRule, https_transport, public_ip
 
 from .fake import FakeApi, reply
 
@@ -140,3 +140,10 @@ class ClientTest(unittest.TestCase):
             with self.assertRaises(ValueError) as caught:
                 Client(user_agent="test", api_key=key)
             self.assertNotIn("secr", str(caught.exception))
+
+
+class CountryListTest(unittest.TestCase):
+    def test_a_one_shot_iterable_or_a_string_is_refused(self):
+        for codes in ("DE", b"DE", map(str.upper, ["de"]), (code for code in ["DE"]), None):
+            with self.assertRaisesRegex(TypeError, "list"):
+                CountryRule("rule", codes, allow=False)
